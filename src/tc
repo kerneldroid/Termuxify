@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -e
+if ! command -v gum >/dev/null 2>&1; then
+    echo -e "\e[1;31m[-] Error: Required dependency 'gum' is not installed.\e[0m"
+    echo -e "\e[1;33m[!] Please run setup.sh first.\e[0m"
+    exit 1
+fi
+call_gum() {
+    command gum "$@"
+}
+echo -e "\e[1;34m[*] Running TermuxCode (tc)...\e[0m"
+install_pkg() {
+    local pkg_name="$1"
+    local title="$2"
+    if ! call_gum spin --spinner dot --title "$title" -- pkg install -y $pkg_name; then
+        echo -e "\e[1;31m[-] Error: Failed to install $pkg_name.\e[0m"
+        return 1
+    fi
+    return 0
+}
+CHOICE=$(call_gum choose "Python 3.13 (Enable JIT)" "Python + Numba (JIT)" "Node.js (LTS)" "Go" "Rust" "Lua" "LuaJIT" --header "Select Development Stack:")
+if ! call_gum spin --spinner dot --title "Updating package lists..." -- pkg update -y; then
+    echo -e "\e[1;31m[-] Error: Failed to update package lists.\e[0m"
+    exit 1
+fi
+case "$CHOICE" in
+  "Python 3.13 (Enable JIT)")
+    if install_pkg "python" "Installing Python 3.13..."; then
+        PYTHON_VER=$(python -V 2>&1 | cut -d' ' -f2)
+        echo -e "[*] Detected Python version: $PYTHON_VER"
+        if ! grep -q "PYTHON_JIT" "$HOME/.bashrc" 2>/dev/null; then
+            echo -e "\n# Termuxify: Enable Python 3.13 JIT\nexport PYTHON_JIT=1" >> "$HOME/.bashrc"
+        fi
+        [ -f "$HOME/.config/nushell/env.nu" ] && ! grep -q "PYTHON_JIT" "$HOME/.config/nushell/env.nu" 2>/dev/null && echo -e "\n\$env.PYTHON_JIT = '1'" >> "$HOME/.config/nushell/env.nu"
+        echo -e "\e[1;32m[+] Python 3.13 JIT enabled!\e[0m"
+    fi
+    ;;
+  "Python + Numba (JIT)")
+    if install_pkg "tur-repo" "Setting up TUR repository..."; then
+        install_pkg "python python-numba" "Installing Python and Numba..."
+    fi
+    ;;
+  "Node.js (LTS)")
+    install_pkg "nodejs" "Installing Node.js..."
+    ;;
+  "Go")
+    install_pkg "golang" "Installing Go..."
+    ;;
+  "Rust")
+    install_pkg "rust" "Installing Rust..."
+    ;;
+  "Lua")
+    install_pkg "lua54" "Installing Lua..."
+    ;;
+  "LuaJIT")
+    install_pkg "luajit" "Installing LuaJIT..."
+    ;;
+esac
+echo -e "\e[1;32m[+] Development stack configured successfully!\e[0m"

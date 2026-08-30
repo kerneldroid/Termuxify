@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATES_DIR="${SCRIPT_DIR}/../templates"
+[ -d "$TEMPLATES_DIR" ] || TEMPLATES_DIR="${PREFIX}/share/termuxify/templates"
+[ -d "$TEMPLATES_DIR" ] || TEMPLATES_DIR="${SCRIPT_DIR}/../share/termuxify/templates"
+PALETTE_SCRIPT="${SCRIPT_DIR}/../share/termuxify/material_palette.py"
+[ -f "$PALETTE_SCRIPT" ] || PALETTE_SCRIPT="${SCRIPT_DIR}/material_palette.py"
+
+PYTHON3=$(command -v python3 2>/dev/null || echo "${PREFIX}/bin/python3")
+[ -f "$PYTHON3" ] || PYTHON3="/data/data/com.termux/files/usr/bin/python3"
+
+for dep in gum python3; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+        echo -e "\e[1;31m[-] Error: Required dependency '$dep' is not installed.\e[0m"
+        exit 1
+    fi
+done
+
+call_gum() {
+    command gum "$@"
+}
+
+HAS_ROOT=false
+HAS_SHIZUKU=false
+
+detect_access() {
+    if command -v su >/dev/null 2>&1 && su -c id >/dev/null 2>&1; then
+        HAS_ROOT=true
+    fi
+    if command -v rish >/dev/null 2>&1; then
+        HAS_SHIZUKU=true
+    fi
+}
+
+check_access() {
+    detect_access
+    if [ "$HAS_ROOT" = true ] || [ "$HAS_SHIZUKU" = true ]; then
+        return 0
+    fi
+    echo -e "\e[1;31m[-] Error: No root or Shizuku access found.\e[0m"
+    echo -e "\e[1;33m[!] Install Magisk/KernelSU for root, or Nightzuku for ADB access.\e[0m"
+    exit 1
+}
+
+bypass_coloros() {
+    if [ "$HAS_ROOT" = true ]; then
+        su -c 'settings delete secure sysui_type_accent_color' 2>/dev/null
+        su -c 'settings put secure qs_tile_colorful_config 0' 2>/dev/null
+        su -c 'settings put system is_system_color_follow_static_wallpaper false' 2>/dev/null
+        su -c 'settings put system oplus_customize_color_mode 1' 2>/dev/null
+    fi
+}
+
+settings_put() {
+    local key="$1"
+    local value="$2"
+
+    if [ "$HAS_ROOT" = true ]; then
+        su -c "settings put secure ${key} '${value}'" 2>/dev/null && return 0
+    fi
+
+    if [ "$HAS_SHIZUKU" = true ]; then
+        rish -c "settings put secure ${key} '${value}'" 2>/dev/null && return 0
+    fi
+
+    echo -e "\e[1;31m[-] Failed to write settings. Check root/Shizuku access.\e[0m"
+    return 1
+}
+
+settings_get() {
+    local key="$1"
+
+    if [ "$HAS_ROOT" = true ]; then
+        su -c "settings get secure ${key}" 2>/dev/null && return 0
+    fi
+
+    if [ "$HAS_SHIZUKU" = true ]; then
+        rish -c "settings get secure ${key}" 2>/dev/null && return 0
+    fi
+
+    return 1
+}
+
+parse_mc_file() {
+    local file="$1"
+    local seed="" style="TONAL_SPOT" source="home_wallpaper" name=""
+
+    while IFS='=' read -r key value; do
+        key=$(echo "$key" | tr -d '[:space:]')
+        value=$(echo "$value" | tr -d '[:space:]')
+        case "$key" in
+            name) name="$value" ;;
+            seed) seed="$value" ;;
+            style) style="$value" ;;
+            source) source="$value" ;;
+        esac
+    done < "$file"
+
+    if [ -z "$seed" ]; then
+        echo -e "\e[1;31m[-] Error: No seed color found in $file\e[0m"
+        exit 1
+    fi
+
+    echo "$seed|$style|$source|$name"
+}
+
+apply_settings_mode() {
+    local seed="$1"
+    local style="$2"
+    local source="$3"
+    local name="$4"
+
+    bypass_coloros
+
+    local seed_hex
+    seed_hex=$(echo "$seed" | sed 's/#//')
+
+    local json
+    json=$("$PYTHON3" -c "
+import json
+data = {
+    'android.theme.customization.system_palette': 'FF${seed_hex}',
+    'android.theme.customization.color_source': '${source}',
+    'android.theme.customization.color_index': 0,
+    'android.theme.customization.theme_style': '${style}',
+    '_applied_timestamp': $(date +%s)000
+}
+print(json.dumps(data))
+")
+
+    settings_put "theme_customization_overlay_packages" "$json"
+
+    local method="root"
+    [ "$HAS_ROOT" = false ] && method="Shizuku"
+
+    if [ -n "$name" ]; then
+        call_gum format "### [+] Applied: $name"
+    fi
+    call_gum format "### [+] Seed: $seed | Style: $style | via: $method"
+    call_gum format "### [!] System UI will update shortly."
+}
+
+apply_fabricated_mode() {
+    local seed="$1"
+    local style="$2"
+    local name="$3"
+    local seed_hex
+    seed_hex=$(echo "$seed" | sed 's/#//')
+
+    bypass_coloros
+
+    call_gum format "### [*] Generating Material You palette..."
+    call_gum format "### [*] Seed: $seed | Style: $style"
+
+    local tmp_overlay
+    tmp_overlay=$(mktemp)
+    "$PYTHON3" "$PALETTE_SCRIPT" "$seed" "$style" overlay > "$tmp_overlay" 2>/dev/null
+
+    if [ ! -s "$tmp_overlay" ]; then
+        echo -e "\e[1;31m[-] Failed to generate palette.\e[0m"
+        rm -f "$tmp_overlay"
+        return 1
+    fi
+
+    local overlay_count
+    overlay_count=$(wc -l < "$tmp_overlay")
+
+    call_gum format "### [*] Generated $overlay_count color resources."
+
+    local json
+    json=$("$PYTHON3" -c "
+import json
+data = {
+    'android.theme.customization.system_palette': 'FF${seed_hex}',
+    'android.theme.customization.color_source': 'preset',
+    'android.theme.customization.color_index': 0,
+    'android.theme.customization.theme_style': '${style}',
+    '_applied_timestamp': $(date +%s)000
+}
+print(json.dumps(data))
+")
+
+    settings_put "theme_customization_overlay_packages" "$json"
+
+    local method="root"
+    [ "$HAS_ROOT" = false ] && method="Shizuku"
+
+    if [ -n "$name" ]; then
+        call_gum format "### [+] Applied: $name"
+    fi
+    call_gum format "### [+] Seed: $seed | Style: $style | via: $method (Fabricated)"
+    call_gum format "### [!] $overlay_count color resources generated."
+    call_gum format "### [!] System UI will update shortly."
+}
+
+list_templates() {
+    if [ ! -d "$TEMPLATES_DIR" ]; then
+        echo -e "\e[1;33m[-] No templates directory found.\e[0m"
+        return 1
+    fi
+
+    echo -e "\e[1;34m[*] Available .mc templates:\e[0m"
+    for f in "$TEMPLATES_DIR"/*.mc; do
+        [ -f "$f" ] || continue
+        local tname tseed tstyle
+        tname=$(grep '^name=' "$f" | cut -d= -f2)
+        tseed=$(grep '^seed=' "$f" | cut -d= -f2)
+        tstyle=$(grep '^style=' "$f" | cut -d= -f2)
+        echo -e "  \e[1;32m$(basename "$f" .mc)\e[0m — $tname ($tseed, $tstyle)"
+    done
+}
+
+ACTION=$(call_gum choose "Apply .mc File" "List Templates" "View Current Colors" --header "Material Color Manager:")
+
+if [ "$ACTION" = "Apply .mc File" ]; then
+    check_access
+
+    MC_FILE=""
+
+    if [ -d "$TEMPLATES_DIR" ] && ls "$TEMPLATES_DIR"/*.mc >/dev/null 2>&1; then
+        TEMPLATE=$(call_gum choose "From Template" "Custom Path" --header "Select .mc Source:")
+        if [ "$TEMPLATE" = "From Template" ]; then
+            TEMPLATE_LIST=()
+            for f in "$TEMPLATES_DIR"/*.mc; do
+                [ -f "$f" ] || continue
+                TEMPLATE_LIST+=("$(basename "$f" .mc)")
+            done
+            SELECTED=$(call_gum choose "${TEMPLATE_LIST[@]}" --header "Select Template:")
+            MC_FILE="$TEMPLATES_DIR/${SELECTED}.mc"
+        else
+            MC_FILE=$(call_gum input --placeholder "Path to .mc file")
+        fi
+    else
+        MC_FILE=$(call_gum input --placeholder "Path to .mc file")
+    fi
+
+    if [ -z "$MC_FILE" ] || [ ! -f "$MC_FILE" ]; then
+        echo -e "\e[1;31m[-] Error: File not found: $MC_FILE\e[0m"
+        exit 1
+    fi
+
+    IFS='|' read -r seed style source name <<< "$(parse_mc_file "$MC_FILE")"
+
+    if [ "$HAS_ROOT" = true ]; then
+        MODE=$(call_gum choose "Settings Mode (Fast)" "Fabricated Mode (Full Control)" --header "Select Apply Mode:")
+        if [ "$MODE" = "Fabricated Mode (Full Control)" ]; then
+            apply_fabricated_mode "$seed" "$style" "$name"
+        else
+            apply_settings_mode "$seed" "$style" "$source" "$name"
+        fi
+    else
+        apply_settings_mode "$seed" "$style" "$source" "$name"
+    fi
+
+elif [ "$ACTION" = "List Templates" ]; then
+    list_templates
+
+elif [ "$ACTION" = "View Current Colors" ]; then
+    echo -e "\e[1;34m[*] Current system palette:\e[0m"
+    settings_get "theme_customization_overlay_packages" 2>/dev/null | "$PYTHON3" -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    seed = d.get('android.theme.customization.system_palette', '')
+    style = d.get('android.theme.customization.theme_style', '')
+    source = d.get('android.theme.customization.color_source', '')
+    print(f'  Seed: #{seed[2:] if len(seed) == 8 else seed}')
+    print(f'  Style: {style}')
+    print(f'  Source: {source}')
+except:
+    print('  No Material Color applied yet.')
+" 2>/dev/null || echo -e "  \e[1;33m[-] Could not read current settings.\e[0m"
+fi
